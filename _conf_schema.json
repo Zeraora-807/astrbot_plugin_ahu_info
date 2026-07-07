@@ -1,0 +1,32 @@
+{
+  "enable_reply": {
+    "description": "引用回复",
+    "hint": "开启后在群聊里回复用户原消息，便于定位上下文。",
+    "type": "bool",
+    "default": true
+  },
+  "default_semester_id": {
+    "description": "默认学期 ID",
+    "hint": "用于课表、studentId 解析等教务接口；可发送“安大学期”查看可用 ID。",
+    "type": "int",
+    "default": 112
+  },
+  "max_grade_items": {
+    "description": "成绩显示条数",
+    "hint": "单次成绩查询最多展示多少条。",
+    "type": "int",
+    "default": 30
+  },
+  "request_timeout": {
+    "description": "请求超时秒数",
+    "hint": "访问 AHU CAS/JW 系统的网络超时时间。",
+    "type": "int",
+    "default": 12
+  },
+  "verify_ssl": {
+    "description": "校验 SSL 证书",
+    "hint": "AHU 部分站点证书链可能异常，默认关闭。",
+    "type": "bool",
+    "default": false
+  }
+}

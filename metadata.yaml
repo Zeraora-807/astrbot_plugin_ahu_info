@@ -1,0 +1,6 @@
+name: astrbot_plugin_ahu_info
+display_name: 安徽大学教务查询
+desc: 支持绑定安大账号并查询考试、成绩、绩点、课表和学期列表。
+version: v3.0.0
+author: Genarch
+repo:
