@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import re
 from datetime import datetime
@@ -24,27 +23,7 @@ from .ahu_client import (
 from .libraries.playwright_renderer import renderer
 from .libraries.template_renderer import render_template
 
-USER_DATA_FILE = DATA_DIR / "user_bindings.json"
-
-
-def init_data() -> None:
-    DATA_DIR.mkdir(exist_ok=True)
-    if not USER_DATA_FILE.exists():
-        USER_DATA_FILE.write_text("{}", encoding="utf-8")
-
-
-def load_user_bindings() -> dict[str, dict[str, str]]:
-    init_data()
-    try:
-        return json.loads(USER_DATA_FILE.read_text(encoding="utf-8"))
-    except Exception:
-        logger.warning("AHU user binding file is broken, resetting.")
-        return {}
-
-
-def save_user_bindings(data: dict[str, dict[str, str]]) -> None:
-    init_data()
-    USER_DATA_FILE.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+SESSION_SECONDS = 60 * 60
 
 
 async def delayed_cleanup(path: str, delay: float = 8.0) -> None:
@@ -59,14 +38,16 @@ async def delayed_cleanup(path: str, delay: float = 8.0) -> None:
 class AhuInfoPlugin(Star):
     def __init__(self, context: Context, config: dict | None = None):
         super().__init__(context)
-        init_data()
+        if (DATA_DIR / "user_bindings.json").exists():
+            logger.warning("发现旧版绑定文件，本版本不会读取，请管理员安全清除旧文件及备份。")
         self.config = config or {}
         self.timeout = int(self.config.get("request_timeout", 30))
         self.verify_ssl = bool(self.config.get("verify_ssl", False))
         self.enable_reply = bool(self.config.get("enable_reply", True))
         self.default_semester_id = int(self.config.get("default_semester_id", AhuClient.DEFAULT_SEMESTER_ID))
         self.max_grade_items = int(self.config.get("max_grade_items", 12))
-        self._client_cache: dict[str, AhuClient] = {}
+        self._sessions: dict[tuple[str, str], tuple[AhuClient, asyncio.TimerHandle]] = {}
+        self._pending: dict[tuple[str, str], object] = {}
         self._sync_module_config()
         logger.info("astrbot_plugin_ahu_info loaded")
 
@@ -107,35 +88,35 @@ class AhuInfoPlugin(Star):
         match = re.match(r"^(?:绑定安大|绑定安大学号|安大绑定)\s+(\S+)\s+(\S+)$", event.message_str.strip())
         if not match:
             return
-        if event.message_obj and event.message_obj.group_id:
-            text = "绑定包含账号密码，请私聊机器人发送：绑定安大 学号 密码"
-            yield await self._status_card(event, "请私聊绑定", text, "warn")
+        # Never quote a message containing credentials, even on render failure.
+        if not event.message_obj or event.message_obj.group_id or not event.get_sender_id():
+            yield event.plain_result("绑定包含账号密码，请仅在私聊中发送。")
             return
-        username, password = match.group(1), match.group(2)
+        key = self._key(event)
+        attempt = self._pending[key] = object()
         try:
-            client = await asyncio.to_thread(self._login_client, username, password)
+            client = await asyncio.to_thread(self._login_client, *match.groups())
+            if self._pending.get(key) is not attempt:
+                client.session.close()
+                return
         except Exception as exc:
-            logger.warning(f"AHU bind failed for {username}: {exc}")
-            text = f"绑定失败：{_friendly_error(exc)}"
-            yield await self._status_card(event, "绑定失败", text, "bad")
+            logger.warning(f"AHU bind failed: {type(exc).__name__}")
+            yield event.plain_result("绑定失败，请检查账号、密码或稍后重试。")
             return
+        finally:
+            if self._pending.get(key) is attempt:
+                self._pending.pop(key)
 
-        sender_id = str(event.get_sender_id())
-        bindings = load_user_bindings()
-        bindings[sender_id] = {"username": username, "password": password}
-        save_user_bindings(bindings)
-        self._client_cache[sender_id] = client
-        text = "绑定成功。之后可发送“安大考试”“安大成绩”“安大课表 今天”查询。"
-        yield await self._status_card(event, "绑定成功", text, "good")
+        self._forget(key)
+        expiry = asyncio.get_running_loop().call_later(SESSION_SECONDS, self._forget, key)
+        self._sessions[key] = client, expiry
+        yield event.plain_result("绑定成功。会话有效期为 1 小时，重启或过期后请重新绑定。")
 
     @filter.regex(r"^(?:安大解绑|解绑安大)$")
     async def unbind_account(self, event: AstrMessageEvent):
-        sender_id = str(event.get_sender_id())
-        bindings = load_user_bindings()
-        if sender_id in bindings:
-            bindings.pop(sender_id, None)
-            save_user_bindings(bindings)
-            self._client_cache.pop(sender_id, None)
+        key = self._key(event)
+        pending = self._pending.pop(key, None)
+        if self._forget(key) or pending is not None:
             yield await self._status_card(event, "已解绑", "已解绑安大账号。", "good")
         else:
             yield await self._status_card(event, "无需解绑", "你还没有绑定安大账号。", "warn")
@@ -143,12 +124,12 @@ class AhuInfoPlugin(Star):
     @filter.regex(r"^安大考试(?:\s+(全部))?$")
     async def query_exams(self, event: AstrMessageEvent):
         include_finished = "全部" in event.message_str
-        binding = self._binding_or_none(event)
-        if not binding:
+        client = self._client(event)
+        if client is None:
             yield await self._status_card(event, "尚未绑定", _bind_hint(), "warn")
             return
         try:
-            exams = await asyncio.to_thread(self._client(event, binding).get_exams, include_finished)
+            exams = await asyncio.to_thread(client.get_exams, include_finished)
         except Exception as exc:
             logger.warning(f"AHU exam query failed: {exc}")
             yield await self._status_card(event, "考试查询失败", f"考试查询失败：{_friendly_error(exc)}", "bad")
@@ -191,12 +172,12 @@ class AhuInfoPlugin(Star):
     @filter.regex(r"^安大成绩(?:\s+(全部))?$")
     async def query_grades(self, event: AstrMessageEvent):
         show_all = "全部" in event.message_str
-        binding = self._binding_or_none(event)
-        if not binding:
+        client = self._client(event)
+        if client is None:
             yield await self._status_card(event, "尚未绑定", _bind_hint(), "warn")
             return
         try:
-            payload = await asyncio.to_thread(self._client(event, binding).get_grades)
+            payload = await asyncio.to_thread(client.get_grades)
         except Exception as exc:
             logger.warning(f"AHU grade query failed: {exc}")
             yield await self._status_card(event, "成绩查询失败", f"成绩查询失败：{_friendly_error(exc)}", "bad")
@@ -251,12 +232,12 @@ class AhuInfoPlugin(Star):
 
     @filter.regex(r"^安大绩点$")
     async def query_gpa(self, event: AstrMessageEvent):
-        binding = self._binding_or_none(event)
-        if not binding:
+        client = self._client(event)
+        if client is None:
             yield await self._status_card(event, "尚未绑定", _bind_hint(), "warn")
             return
         try:
-            gpa = await asyncio.to_thread(self._client(event, binding).get_gpa)
+            gpa = await asyncio.to_thread(client.get_gpa)
         except Exception as exc:
             logger.warning(f"AHU GPA query failed: {exc}")
             yield await self._status_card(event, "绩点查询失败", f"绩点查询失败：{_friendly_error(exc)}", "bad")
@@ -296,12 +277,12 @@ class AhuInfoPlugin(Star):
     async def query_schedule(self, event: AstrMessageEvent):
         arg_match = re.match(r"^安大课表(?:\s+(\S+))?$", event.message_str.strip())
         arg = arg_match.group(1) if arg_match else None
-        binding = self._binding_or_none(event)
-        if not binding:
+        client = self._client(event)
+        if client is None:
             yield await self._status_card(event, "尚未绑定", _bind_hint(), "warn")
             return
         try:
-            data = await asyncio.to_thread(self._client(event, binding).get_schedule, self.default_semester_id)
+            data = await asyncio.to_thread(client.get_schedule, self.default_semester_id)
         except Exception as exc:
             logger.warning(f"AHU schedule query failed: {exc}")
             yield await self._status_card(event, "课表查询失败", f"课表查询失败：{_friendly_error(exc)}", "bad")
@@ -348,12 +329,12 @@ class AhuInfoPlugin(Star):
 
     @filter.regex(r"^安大学期$")
     async def query_semesters(self, event: AstrMessageEvent):
-        binding = self._binding_or_none(event)
-        if not binding:
+        client = self._client(event)
+        if client is None:
             yield await self._status_card(event, "尚未绑定", _bind_hint(), "warn")
             return
         try:
-            semesters = await asyncio.to_thread(self._client(event, binding).get_semesters)
+            semesters = await asyncio.to_thread(client.get_semesters)
         except Exception as exc:
             logger.warning(f"AHU semester query failed: {exc}")
             yield await self._status_card(event, "学期查询失败", f"学期查询失败：{_friendly_error(exc)}", "bad")
@@ -378,17 +359,35 @@ class AhuInfoPlugin(Star):
             "sections": [{"title": "学期列表", "items": card_items}],
         }, "\n".join(lines))
 
-    def _client(self, event: AstrMessageEvent, binding: dict[str, str]) -> AhuClient:
-        sender_id = str(event.get_sender_id())
-        cached = self._client_cache.get(sender_id)
-        if cached and cached.username == binding["username"] and cached.password == binding["password"]:
-            cached.timeout = self.timeout
-            cached.verify_ssl = self.verify_ssl
-            cached.DEFAULT_SEMESTER_ID = self.default_semester_id
-            return cached
-        client = self._new_client(binding["username"], binding["password"])
-        self._client_cache[sender_id] = client
+    @staticmethod
+    def _key(event: AstrMessageEvent) -> tuple[str, str]:
+        return event.get_platform_id(), str(event.get_sender_id())
+
+    def _forget(self, key: tuple[str, str]) -> bool:
+        entry = self._sessions.pop(key, None)
+        if entry is None:
+            return False
+        client, expiry = entry
+        expiry.cancel()
+        client.session.close()
+        return True
+
+    def _client(self, event: AstrMessageEvent) -> AhuClient | None:
+        key = self._key(event)
+        entry = self._sessions.get(key)
+        if entry is None:
+            return None
+        client, expiry = entry
+        if asyncio.get_running_loop().time() >= expiry.when() or not client.logged_in:
+            self._forget(key)
+            return None
         return client
+
+    async def terminate(self):
+        self._pending.clear()
+        for key in list(self._sessions):
+            self._forget(key)
+        await renderer.cleanup()
 
     def _new_client(self, username: str, password: str) -> AhuClient:
         client = AhuClient(username, password, timeout=self.timeout, verify_ssl=self.verify_ssl)
@@ -397,11 +396,14 @@ class AhuInfoPlugin(Star):
 
     def _login_client(self, username: str, password: str) -> AhuClient:
         client = self._new_client(username, password)
-        client.check_login()
-        return client
-
-    def _binding_or_none(self, event: AstrMessageEvent) -> dict[str, str] | None:
-        return load_user_bindings().get(str(event.get_sender_id()))
+        try:
+            client.check_login()
+            return client
+        except Exception:
+            client.session.close()
+            raise
+        finally:
+            client.password = ""
 
     def _text_result(self, event: AstrMessageEvent, text: str):
         if is_reply_enabled() and event.message_obj and getattr(event.message_obj, "message_id", None):
@@ -454,7 +456,7 @@ class AhuInfoPlugin(Star):
 
 
 def _bind_hint() -> str:
-    return "你还没有绑定安大账号，请发送：绑定安大 学号 密码"
+    return "会话不存在或已过期，请私聊发送：绑定安大 学号 密码"
 
 
 def _friendly_error(exc: Exception) -> str:

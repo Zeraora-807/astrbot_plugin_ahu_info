@@ -175,8 +175,14 @@ class AhuClient:
             "items": [self._activity_to_item(item) for item in activities],
         }
 
+    @property
+    def logged_in(self) -> bool:
+        return self._logged_in
+
     def _ensure_login(self) -> None:
         if not self._logged_in:
+            if not self.password:
+                raise AhuError("教务登录已失效，请私聊重新绑定账号。")
             self.login()
 
     def _request(self, method: str, url: str, **kwargs: Any) -> requests.Response:
@@ -214,7 +220,7 @@ class AhuClient:
             location = response.headers.get("Location", "")
             if "cas/login" in location or "/cas/" in location:
                 self._logged_in = False
-                raise AhuError("教务登录已失效，请重试或重新绑定账号。")
+                raise AhuError("教务登录已失效，请私聊重新绑定账号。")
         if not response.ok:
             raise AhuError(f"教务请求失败：HTTP {response.status_code}")
         response.encoding = response.encoding or "utf-8"
